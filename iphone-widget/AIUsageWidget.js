@@ -83,7 +83,8 @@ function toCookieHeader(input, defaultName) {
   return `${defaultName}=${s}`;
 }
 
-async function fetchJSON(url, headers) {
+// sink を渡すと、サーバーが新しく発行した Cookie を sink.cookies に入れて返す
+async function fetchJSON(url, headers, sink) {
   const req = new Request(url);
   req.timeoutInterval = 20;
   req.headers = Object.assign(
@@ -97,6 +98,7 @@ async function fetchJSON(url, headers) {
     throw new Error("通信エラー: " + e.message);
   }
   const status = req.response ? req.response.statusCode : 0;
+  if (sink) sink.cookies = (req.response && req.response.cookies) || [];
   if (status === 401 || status === 403) {
     if (/cloudflare|cf-chl|Just a moment/i.test(body || "")) {
       throw new Error("Cloudflareにブロックされました");
@@ -263,7 +265,9 @@ async function fetchClaude() {
 
   let json;
   try {
-    json = await fetchJSON(`https://claude.ai/api/organizations/${org}/usage`, headers);
+    const sink = {};
+    json = await fetchJSON(`https://claude.ai/api/organizations/${org}/usage`, headers, sink);
+    saveRenewedClaudeCookie(sink.cookies);
   } catch (e) {
     // 組織が変わった可能性があるので次回は取り直す
     kc.del(KEY.claudeOrg);
@@ -353,6 +357,31 @@ function parseChatGPTUsage(json) {
   return { rows, credits, plan: json.plan_type || null, resetCount };
 }
 
+// ===== Cookie の自動延長 =====
+// ログインの鍵は、使われるたびにサーバーが新しい鍵 (期限を延ばしたもの) を
+// 返してくることがある。それを保存しておけば、期限切れになりにくくなる。
+function cookieValue(cookies, name) {
+  const c = (cookies || []).find((x) => x && x.name === name);
+  return c && c.value ? String(c.value) : null;
+}
+
+function saveRenewedChatGPTCookie(cookies) {
+  const name = "__Secure-next-auth.session-token";
+  const one = cookieValue(cookies, name);
+  const c0 = cookieValue(cookies, `${name}.0`);
+  const c1 = cookieValue(cookies, `${name}.1`);
+  if (c0 && c1) {
+    kc.set(KEY.chatgptCookie, `${name}.0=${c0}; ${name}.1=${c1}`);
+  } else if (one && one.startsWith("eyJ")) {
+    kc.set(KEY.chatgptCookie, one);
+  }
+}
+
+function saveRenewedClaudeCookie(cookies) {
+  const v = cookieValue(cookies, "sessionKey") || cookieValue(cookies, "sessionKeyV3");
+  if (v && v.startsWith("sk-ant-")) kc.set(KEY.claudeCookie, v);
+}
+
 // 保存された値から、試す Cookie ヘッダーの候補を作る
 function chatgptCookieCandidates(raw) {
   const name = "__Secure-next-auth.session-token";
@@ -386,11 +415,14 @@ async function chatgptAccessToken() {
   const { list, info } = chatgptCookieCandidates(kc.get(KEY.chatgptCookie));
   let lastKeys = "";
   for (const cookie of list) {
-    const s = await fetchJSON("https://chatgpt.com/api/auth/session", {
-      Cookie: cookie,
-      Referer: "https://chatgpt.com/",
-    });
+    const sink = {};
+    const s = await fetchJSON(
+      "https://chatgpt.com/api/auth/session",
+      { Cookie: cookie, Referer: "https://chatgpt.com/" },
+      sink
+    );
     if (s && s.accessToken) {
+      saveRenewedChatGPTCookie(sink.cookies);
       return { token: s.accessToken, accountId: s.account ? s.account.id : null };
     }
     lastKeys = Object.keys(s || {}).join(",") || "空";
